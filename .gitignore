@@ -1,0 +1,28 @@
+# Local secrets
+.env
+
+# Virtual environments
+.venv/
+venv/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated application data
+storage/uploads/*
+storage/processed/*
+storage/textract_output/*
+!storage/uploads/.gitkeep
+!storage/processed/.gitkeep
+!storage/textract_output/.gitkeep
+
+Test for OCR/
+*.pdf
+
+# Runtime logs
+logs/*.log
+
+# Streamlit secrets
+.streamlit/secrets.toml
