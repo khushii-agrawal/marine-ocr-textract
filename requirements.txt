@@ -1,1 +1,10 @@
-# Add pinned project dependencies here.
+# Runtime dependencies.
+streamlit
+pandas
+boto3
+pypdf
+pymupdf
+python-dotenv
+openpyxl
+google-genai>=1.0.0
+pydantic>=2.7

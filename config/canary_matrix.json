@@ -1,0 +1,14 @@
+[
+  {"name":"volume_i","directory":"09-06-2026","page":24,"component":"Main Engine","subcomponent":"Safety Equipment","extracted_pdf":"ME_SafetyEquipment.pdf","drawing_with_position":true},
+  {"name":"aux_engine","directory":"11-06-2026","page":12,"component":"Auxiliary Engine","subcomponent":"Crankcase","drawing_with_position":true},
+  {"name":"electrical_11l","directory":"Test 1 Elec","page":47,"component":"Main Distribution Board 3X230V","subcomponent":"Main Distribution Board 3X230V","extracted_pdf":"MD_MAINDISTRIBUTIONBOARD3X230V.PDF","drawing_without_position":true},
+  {"name":"fire_co2","directory":"Test 10 Fire","page":100,"component":"HP Co2 Extinguishing Fire Fighting System","subcomponent":"CO2 Cylinder W/pneumatic Operate Valve","extracted_pdf":"HPEFFS_CO2CylinderW/pneumaticOperateValve.pdf","drawing_with_position":true},
+  {"name":"electrical_12ep","directory":"Test 2 Elec","page":45,"component":"Emergency Distribution Board 3X415V","subcomponent":"Emergency Distribution Board 3X415V","extracted_pdf":"ED_EMERGENCYDISTRIBUTIONBOARD3X415V.PDF","drawing_without_position":true},
+  {"name":"yard_drawing","directory":"Test 3 Yard","page":72,"component":"Main Engine","subcomponent":"Main Engine","extracted_pdf":"MEYS_MainEngine001pdf","drawing_without_position":true},
+  {"name":"packing_list","directory":"Test 4 Packing List","page":18,"component":"Marine Radar","subcomponent":"Marine Radar","drawing_without_position":true},
+  {"name":"pump","directory":"Test 5 Pump","page":12,"drawing_without_position":true},
+  {"name":"navigation","directory":"Test 6 Navigation","page":19,"component":"Echo Sounder","subcomponent":"Echo Sounder","drawing_without_position":true},
+  {"name":"fan","directory":"Test 7 Fan","page":19,"component":"Purifier Room Exhaust Fan","subcomponent":"Purifier Room Exhaust Fan","extracted_pdf":"F_PurifierRoomExhaustFan.pdf","drawing_with_position":true},
+  {"name":"hvac","directory":"Test 8 HVAC","page":7,"component":"Air Condensing Unit","subcomponent":"Central AC Plant","extracted_pdf":"ACU_CentralACPlant.pdf"},
+  {"name":"steering","directory":"Test 9 Steering Gear","page":9,"component":"Steering Gear","subcomponent":"Tiller","extracted_pdf":"SG_Tiller.pdf","drawing_with_position":true}
+]

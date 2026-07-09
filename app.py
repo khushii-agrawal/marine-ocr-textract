@@ -1,95 +1,920 @@
-"""Main Streamlit entry point for AWS OCR."""
+"""Streamlit workflow for page-scoped, cached AWS Textract extraction."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pandas as pd
 import streamlit as st
-from core.page_parser import parse_page_range
+
+from core.evaluator import evaluate_rows, load_template_rows
+from core.confidence_scorer import ConfidenceScorer
+from core.extraction_router import ExtractionRouter, PageExtractionRequest
+from core.feedback_store import (
+    append_feedback,
+    apply_rules_to_rows,
+    build_correction_rule,
+    load_rules,
+    save_rule,
+)
+from core.field_mapper import group_parts_list_rows, map_to_template
+from core.ocr_cache import OCRCache
+from core.ocr_preprocessor import prepare_page_for_ocr
+from core.page_parser import manual_name_from_scoped_filename, page_expression_from_filename, parse_page_range
 from core.pdf_extractor import extract_pages, get_page_count
 from core.rotation_corrector import correct_pdf_rotation
-from core.textract_client import analyze_single_page_bytes
-import json
+from core.response_validator import CanonicalSpareRow, ConfidenceLevel, FieldConfidence
+from core.schema import HEADER_ALIASES, TEMPLATE_COLUMNS
+from core.table_parser import context_summary_row, infer_page_context, is_data_sheet_context, is_drawing_context, register_header_overrides
+from core.textract_client import FEATURES, analyze_single_page_cached
+from core.xlsm_writer import write_rows_to_xlsm
 
-st.set_page_config(page_title="Marine OCR - Textract Test", layout="wide")
-st.title("Marine OCR — Manual Page Extractor & Textract Test")
 
-# Initialize session state to persist data across reruns
-if "minimized_pdf" not in st.session_state:
-    st.session_state.minimized_pdf = None
-if "corrected_pdf" not in st.session_state:
-    st.session_state.corrected_pdf = None
+st.set_page_config(page_title="Marine OCR", layout="wide")
+st.title("Marine OCR — page-scoped extraction")
 
-# ---------- Step 1: Upload ----------
+PIPELINE_VERSION = "2026-07-07-manufacturer-range-gate-v1"
+
+
+def _extracted_pdf_name_for(sub_component_name: object) -> str:
+    """UI-safe filename derivation; avoids hot-reload dependency on schema helpers."""
+    name = " ".join(str(sub_component_name or "").split()).strip()
+    if name.casefold().endswith(".pdf"):
+        name = name[:-4].strip()
+    return f"{name}.pdf" if name else ""
+
+
+def _filename_fallback_record_pages(
+    rows: list[dict],
+    *,
+    explicit_context_by_page: dict[str, bool],
+    manual_pdf_name: str,
+) -> list[str]:
+    """Find record pages whose equipment name came only from the filename."""
+    fallback = " ".join(Path(str(manual_pdf_name or "")).stem.casefold().split())
+    if not fallback:
+        return []
+    pages = {
+        str(row.get("Page No", ""))
+        for row in rows
+        if row.get("Name Of Spare")
+        and not explicit_context_by_page.get(str(row.get("Page No", "")), False)
+        and " ".join(str(row.get("Component Name") or "").casefold().split())
+        == fallback
+    }
+    return sorted(
+        filter(None, pages),
+        key=lambda value: (
+            not value.isdigit(),
+            int(value) if value.isdigit() else value,
+        ),
+    )
+
+
+def _missing_manufacturer_record_pages(rows: list[dict]) -> list[str]:
+    """Find genuine record pages whose Manufacturer is blank."""
+    pages = {
+        str(row.get("Page No", ""))
+        for row in rows
+        if row.get("Name Of Spare") and not str(row.get("Manufacturer") or "").strip()
+    }
+    return sorted(
+        filter(None, pages),
+        key=lambda value: (
+            not value.isdigit(),
+            int(value) if value.isdigit() else value,
+        ),
+    )
+
+
+def _rewrite_result_bundle() -> None:
+    result_path = st.session_state.get("result_path")
+    if not result_path:
+        return
+    try:
+        path = Path(result_path)
+        if not path.exists():
+            return
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["rows"] = st.session_state.mapped_rows
+        payload["confidence"] = st.session_state.confidence_rows
+        payload["review_row_indexes"] = st.session_state.review_rows
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    except (OSError, json.JSONDecodeError):
+        return
+
+
+@st.dialog("Component information not found")
+def _component_context_dialog(
+    *,
+    gate_signature: str,
+    filename_suggestion: str,
+    missing_pages: list[int | str],
+) -> None:
+    page_list = ", ".join(str(page) for page in missing_pages)
+    st.warning(
+        "Record-bearing page(s) " + page_list + " do not contain a reliable Component "
+        "or Sub Component name. Their current value comes only from the PDF filename "
+        "and may be wrong."
+    )
+    choice = st.radio(
+        "Do you want to provide these values explicitly?",
+        ("Yes", "No"),
+        key=f"context_gate_choice_{gate_signature}",
+        horizontal=True,
+    )
+    component = ""
+    subcomponent = ""
+    if choice == "Yes":
+        component = st.text_input(
+            "Component Name",
+            key=f"context_gate_component_{gate_signature}",
+        )
+        subcomponent = st.text_input(
+            "Sub Component Name",
+            key=f"context_gate_subcomponent_{gate_signature}",
+        )
+    else:
+        st.info(
+            f"Continue with PDF filename fallback: {filename_suggestion or 'Unavailable'}"
+        )
+
+    if st.button("Continue extraction", type="primary", key=f"context_gate_continue_{gate_signature}"):
+        if choice == "Yes" and (not component.strip() or not subcomponent.strip()):
+            st.error("Enter both Component Name and Sub Component Name to continue.")
+            return
+        if choice == "Yes":
+            target_pages = {str(page) for page in missing_pages}
+            for index, row in enumerate(st.session_state.mapped_rows):
+                if str(row.get("Page No", "")) not in target_pages:
+                    continue
+                row["Component Name"] = component.strip()
+                row["Sub Component Name"] = subcomponent.strip()
+                row["Extracted Pdf name if required"] = _extracted_pdf_name_for(
+                    subcomponent
+                )
+                if index < len(st.session_state.confidence_rows):
+                    st.session_state.confidence_rows[index]["Component Name"] = "HIGH"
+                    st.session_state.confidence_rows[index]["Sub Component Name"] = "HIGH"
+            _rewrite_result_bundle()
+        st.session_state.context_gate_approved_for = gate_signature
+        st.session_state.context_gate_open = False
+        st.rerun()
+
+
+@st.dialog("Manufacturer information not found")
+def _manufacturer_context_dialog(
+    *,
+    gate_signature: str,
+    missing_pages: list[int | str],
+    selected_pages: list[int],
+    total_pages: int,
+) -> None:
+    page_list = ", ".join(str(page) for page in missing_pages)
+    st.warning(
+        "Record-bearing page(s) " + page_list + " do not contain a reliable "
+        "Manufacturer value."
+    )
+    choice = st.radio(
+        "Do you want to provide Manufacturer explicitly?",
+        ("Yes", "No"),
+        key=f"manufacturer_gate_choice_{gate_signature}",
+        horizontal=True,
+    )
+    manufacturer = ""
+    target_page_values = [int(page) for page in selected_pages]
+    page_scope = page_list
+    if choice == "Yes":
+        manufacturer = st.text_input(
+            "Manufacturer",
+            key=f"manufacturer_gate_value_{gate_signature}",
+        )
+        page_scope = st.text_input(
+            "Apply to page(s)",
+            value=page_list,
+            placeholder="12-15,21-30",
+            help=(
+                "Use PDF page numbers. Default is the detected missing-manufacturer "
+                "record pages; you can enter a custom range like 12-15,21-30."
+            ),
+            key=f"manufacturer_gate_pages_{gate_signature}",
+        )
+    else:
+        st.info("Continue with blank Manufacturer for these rows.")
+
+    if st.button(
+        "Continue extraction",
+        type="primary",
+        key=f"manufacturer_gate_continue_{gate_signature}",
+    ):
+        if choice == "Yes" and not manufacturer.strip():
+            st.error("Enter Manufacturer to continue.")
+            return
+        if choice == "Yes":
+            try:
+                parsed_pages, invalid_pages = parse_page_range(page_scope, total_pages)
+            except ValueError as error:
+                st.error(str(error))
+                return
+            target_page_set = set(parsed_pages)
+            selected_page_set = set(target_page_values)
+            outside_selection = sorted(target_page_set - selected_page_set)
+            if invalid_pages:
+                st.error(f"Out-of-range pages are not allowed here: {invalid_pages}")
+                return
+            if outside_selection:
+                st.error(
+                    "These pages were not part of the current extraction: "
+                    + ", ".join(str(page) for page in outside_selection)
+                )
+                return
+            if not target_page_set:
+                st.error("Enter at least one page or page range.")
+                return
+            target_pages = {str(page) for page in target_page_set}
+            for index, row in enumerate(st.session_state.mapped_rows):
+                if str(row.get("Page No", "")) not in target_pages:
+                    continue
+                if not str(row.get("Manufacturer") or "").strip():
+                    row["Manufacturer"] = manufacturer.strip()
+                    if index < len(st.session_state.confidence_rows):
+                        st.session_state.confidence_rows[index]["Manufacturer"] = "HIGH"
+            _rewrite_result_bundle()
+        st.session_state.manufacturer_gate_approved_for = gate_signature
+        st.session_state.manufacturer_gate_open = False
+        st.rerun()
+
+
+@st.cache_resource
+def get_extraction_router(pipeline_version: str) -> ExtractionRouter:
+    _ = pipeline_version
+    return ExtractionRouter()
+
+
+hybrid_router = get_extraction_router(PIPELINE_VERSION)
+st.caption(
+    "Gemini semantic fallback: enabled"
+    if hybrid_router.gemini.configured
+    else "Gemini semantic fallback: disabled (set GEMINI_API_KEY); deterministic extraction remains active"
+)
+
+for key, default in {
+    "source_hash": "",
+    "corrected_pdf": None,
+    "selected_pages": [],
+    "page_analyses": [],
+    "mapped_rows": [],
+    "result_path": "",
+    "unmatched_headers": [],
+    "confidence_rows": [],
+    "review_rows": [],
+    "extraction_warnings": [],
+    "applied_feedback_rules": [],
+    "context_gate_approved_for": "",
+    "context_gate_open": False,
+    "manufacturer_gate_approved_for": "",
+    "manufacturer_gate_open": False,
+    "parse_requested": False,
+    "context_only_pages": [],
+    "ignored_pages": [],
+}.items():
+    st.session_state.setdefault(key, default)
+
+if st.session_state.get("pipeline_version") != PIPELINE_VERSION:
+    # Keep paid OCR responses, but invalidate stale mapped rows after parser
+    # upgrades so old section headings cannot be exported accidentally.
+    st.session_state.mapped_rows = []
+    st.session_state.unmatched_headers = []
+    st.session_state.confidence_rows = []
+    st.session_state.review_rows = []
+    st.session_state.extraction_warnings = []
+    st.session_state.applied_feedback_rules = []
+    st.session_state.result_path = ""
+    st.session_state.context_gate_approved_for = ""
+    st.session_state.context_gate_open = False
+    st.session_state.manufacturer_gate_approved_for = ""
+    st.session_state.manufacturer_gate_open = False
+    st.session_state.parse_requested = False
+    st.session_state.context_only_pages = []
+    st.session_state.ignored_pages = []
+    st.session_state.pipeline_version = PIPELINE_VERSION
+
 uploaded_file = st.file_uploader("Upload manufacturer manual (PDF)", type=["pdf"])
-
 if uploaded_file:
-    file_bytes = uploaded_file.read()
-    total_pages = get_page_count(file_bytes)
-    st.info(f"Total pages in PDF: {total_pages}")
+    file_bytes = uploaded_file.getvalue()
+    source_hash = hashlib.sha256(file_bytes).hexdigest()
+    if source_hash != st.session_state.source_hash:
+        st.session_state.source_hash = source_hash
+        st.session_state.corrected_pdf = None
+        st.session_state.selected_pages = []
+        st.session_state.page_analyses = []
+        st.session_state.mapped_rows = []
+        st.session_state.result_path = ""
+        st.session_state.unmatched_headers = []
+        st.session_state.confidence_rows = []
+        st.session_state.review_rows = []
+        st.session_state.extraction_warnings = []
+        st.session_state.applied_feedback_rules = []
+        st.session_state.context_gate_approved_for = ""
+        st.session_state.context_gate_open = False
+        st.session_state.manufacturer_gate_approved_for = ""
+        st.session_state.manufacturer_gate_open = False
+        st.session_state.parse_requested = False
+        st.session_state.context_only_pages = []
+        st.session_state.ignored_pages = []
+        for key in (
+            "component_override", "subcomponent_override", "manufacturer_override",
+            "model_override",
+            "pending_component_override", "pending_subcomponent_override",
+        ):
+            st.session_state.pop(key, None)
 
-    # ---------- Step 2: Page range input ----------
+    total_pages = get_page_count(file_bytes)
+    filename_expression = page_expression_from_filename(uploaded_file.name)
+    st.info(f"Manual: {total_pages} pages. Filename page scope: {filename_expression or 'not present'}")
     page_input = st.text_input(
-        "Enter page range (e.g. 1,3,5-8)",
-        placeholder="1,3,5-8"
+        "Pages to extract",
+        value=filename_expression,
+        placeholder="1,3,5-8",
+        help="A 'Pg ...' list in the filename is filled automatically; you can correct it before processing.",
     )
 
     if page_input:
-        valid_pages, invalid_pages = parse_page_range(page_input, total_pages)
-
+        try:
+            valid_pages, invalid_pages = parse_page_range(page_input, total_pages)
+        except ValueError as error:
+            st.error(str(error))
+            valid_pages, invalid_pages = [], []
         if invalid_pages:
-            st.warning(f"Ignoring out-of-range pages: {invalid_pages}")
-
+            st.warning(f"Out-of-range pages ignored: {invalid_pages}")
         if valid_pages:
-            st.success(f"Will extract pages: {valid_pages}")
+            st.success(f"Only these {len(valid_pages)} pages will be processed: {valid_pages}")
 
-            # ---------- Step 3: Extract + Rotate Correct ----------
-            if st.button("Extract & Fix Rotation"):
-                with st.spinner("Extracting selected pages..."):
-                    minimized_pdf = extract_pages(file_bytes, valid_pages)
-                    st.session_state.minimized_pdf = minimized_pdf
+            if st.button("Extract selected pages & fix rotation"):
+                with st.spinner("Preparing selected pages..."):
+                    selected_pdf = extract_pages(file_bytes, valid_pages)
+                    st.session_state.corrected_pdf = correct_pdf_rotation(selected_pdf)
+                    st.session_state.selected_pages = valid_pages
+                    st.session_state.page_analyses = []
+                    st.session_state.mapped_rows = []
+                    st.session_state.result_path = ""
+                    st.session_state.unmatched_headers = []
+                    st.session_state.confidence_rows = []
+                    st.session_state.review_rows = []
+                    st.session_state.extraction_warnings = []
+                    st.session_state.applied_feedback_rules = []
+                    st.session_state.context_gate_approved_for = ""
+                    st.session_state.context_gate_open = False
+                    st.session_state.manufacturer_gate_approved_for = ""
+                    st.session_state.manufacturer_gate_open = False
+                    st.session_state.parse_requested = False
+                    st.session_state.context_only_pages = []
+                    st.session_state.ignored_pages = []
+                    for key in (
+                        "component_override", "subcomponent_override",
+                        "manufacturer_override", "model_override", "pending_component_override",
+                        "pending_subcomponent_override",
+                    ):
+                        st.session_state.pop(key, None)
 
-                with st.spinner("Detecting and correcting rotation (this may take a moment)..."):
-                    corrected_pdf = correct_pdf_rotation(minimized_pdf)
-                    st.session_state.corrected_pdf = corrected_pdf
+    if st.session_state.corrected_pdf and st.session_state.selected_pages:
+        selected_pages = st.session_state.selected_pages
+        corrected_pdf = st.session_state.corrected_pdf
+        cache = OCRCache()
+        prepared_pages = [
+            prepare_page_for_ocr(extract_pages(corrected_pdf, [index]))
+            for index in range(1, len(selected_pages) + 1)
+        ]
+        page_documents = [page_bytes for page_bytes, _ in prepared_pages]
+        cache_identities = [
+            f"source-sha256:{source_hash}|page:{page}|rotation-metadata-v1"
+            for page in selected_pages
+        ]
+        cached_count = sum(
+            cache.load(cache.key(page_bytes, "aws-textract", FEATURES, identity=identity), "aws-textract") is not None
+            for page_bytes, identity in zip(page_documents, cache_identities)
+        )
+        st.caption(f"OCR cache: {cached_count}/{len(page_documents)} pages already saved; only misses call AWS.")
 
-                st.success("Pages extracted and rotation corrected!")
+        if st.button(f"Analyze {len(page_documents)} selected page(s) with Textract"):
+            progress = st.progress(0)
+            analyses = []
+            for offset, (source_page, page_bytes) in enumerate(zip(selected_pages, page_documents), start=1):
+                try:
+                    response, cache_hit, cache_path = analyze_single_page_cached(
+                        page_bytes,
+                        source_filename=uploaded_file.name,
+                        source_page=source_page,
+                        source_document_hash=source_hash,
+                        cache=cache,
+                    )
+                    analyses.append({
+                        "source_page": source_page,
+                        "response": response,
+                        "cache_hit": cache_hit,
+                        "cache_path": cache_path,
+                        "preprocessing": prepared_pages[offset - 1][1],
+                    })
+                except Exception as error:
+                    st.error(f"Page {source_page} failed: {error}. Earlier completed pages remain cached.")
+                    break
+                finally:
+                    progress.progress(offset / len(page_documents))
+            st.session_state.page_analyses = analyses
+            hits = sum(item["cache_hit"] for item in analyses)
+            st.success(f"Completed {len(analyses)} pages ({hits} cache hits, {len(analyses) - hits} new AWS calls).")
 
-            # ---------- Step 4: Show download + Textract option ----------
-            if st.session_state.corrected_pdf:
-                st.download_button(
-                    "Download corrected PDF",
-                    data=st.session_state.corrected_pdf,
-                    file_name="corrected_minimized.pdf",
-                    mime="application/pdf"
+    if st.session_state.page_analyses:
+        with st.expander("Page header/footer audit"):
+            for analysis in st.session_state.page_analyses:
+                context = infer_page_context(analysis["response"])
+                st.write({
+                    "page": analysis["source_page"],
+                    "top": context.get("_top_lines", []),
+                    "bottom": context.get("_bottom_lines", []),
+                })
+
+        st.subheader("Parts/drawing table mapping")
+        with st.expander("Emergency overrides", expanded=False):
+            st.caption(
+                "Leave these blank for automatic per-page inference. These values replace the "
+                "inferred values across every selected page."
+            )
+            component_name = st.text_input(
+                "Component / System override", key="component_override"
+            )
+            subcomponent_name = st.text_input(
+                "Sub Component override", key="subcomponent_override"
+            )
+            manufacturer_name = st.text_input(
+                "Manufacturer override", key="manufacturer_override"
+            )
+            model_name = st.text_input(
+                "Model override", key="model_override"
+            )
+        manual_pdf_name = st.text_input(
+            "Manual PDF name for template",
+            value=manual_name_from_scoped_filename(uploaded_file.name),
+        )
+        page_kind = st.selectbox(
+            "Page classification",
+            ("Auto", "Table/list without positional drawing", "Drawing with position numbers"),
+        )
+        use_grounded_vision = st.checkbox(
+            "Evidence-grounded vision pilot (configured Gemini attempt budget)",
+            value=hybrid_router.gemini.configured,
+            disabled=not hybrid_router.gemini.configured,
+            help=(
+                "Gemini identifies record/context/ignore regions from the page image using the "
+                "attempt budget configured in .env; "
+                "Textract line evidence is required for accepted identifiers. Falls back "
+                "to deterministic Textract without another LLM request if grounding fails."
+            ),
+        )
+
+        selected_page_contexts = [
+            infer_page_context(analysis["response"])
+            for analysis in st.session_state.page_analyses
+        ]
+        gate_signature = hashlib.sha256(
+            (
+                source_hash
+                + "|"
+                + ",".join(str(page) for page in selected_pages)
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+
+        if st.button("Infer fields and parse cached pages"):
+            st.session_state.parse_requested = True
+
+        should_parse = bool(st.session_state.parse_requested)
+        if should_parse:
+            st.session_state.parse_requested = False
+            all_raw_rows: list[dict] = []
+            semantic_rows: list[dict] = []
+            semantic_confidence: list[dict] = []
+            semantic_review_indexes: list[int] = []
+            extraction_warnings: list[str] = []
+            context_only_pages: list[int | str] = []
+            ignored_pages: list[int | str] = []
+            unmatched_headers: set[str] = set()
+            reviewed_tables = 0
+            parse_total = len(st.session_state.page_analyses)
+            parse_progress = st.progress(0)
+            parse_status = st.empty()
+            if hasattr(hybrid_router, "begin_document"):
+                hybrid_router.begin_document(source_hash)
+            for parse_index, analysis in enumerate(st.session_state.page_analyses, start=1):
+                page_has_semantic_rows = False
+                parse_status.info(
+                    f"Processing page {analysis['source_page']} "
+                    f"({parse_index}/{parse_total}) — parsing and Gemini inference..."
+                )
+                page_context = infer_page_context(analysis["response"])
+                if subcomponent_name:
+                    page_context["SUBCOMPONENT"] = subcomponent_name
+                page_context.update({
+                    "subcomponent_name": subcomponent_name,
+                    "manufacturer": manufacturer_name,
+                    "model": model_name,
+                })
+                if model_name:
+                    page_context["MODEL"] = model_name
+                if page_kind == "Table/list without positional drawing":
+                    page_context["Drawing Page Without Pos.No"] = "Yes"
+                elif page_kind == "Drawing with position numbers":
+                    page_context["Drawing Page With Pos.No"] = "Yes"
+                if is_data_sheet_context(page_context):
+                    summary = context_summary_row(page_context, analysis["source_page"])
+                    if summary:
+                        if subcomponent_name:
+                            summary["SUBCOMPONENT"] = subcomponent_name
+                            summary["DESCRIPTION"] = subcomponent_name
+                        all_raw_rows.append(summary)
+                else:
+                    page_response = dict(analysis["response"])
+                    page_response["_page_document_bytes"] = page_documents[
+                        selected_pages.index(analysis["source_page"])
+                    ]
+                    router_context = {
+                        key: str(value)
+                        for key, value in page_context.items()
+                        if not key.startswith("_") and isinstance(value, (str, int, float))
+                    }
+                    result = hybrid_router.extract_page(PageExtractionRequest(
+                        textract_response=page_response,
+                        source_page=analysis["source_page"],
+                        manual_pdf_name=manual_pdf_name,
+                        component_name=component_name,
+                        sub_component_name=subcomponent_name,
+                        manufacturer_name=manufacturer_name,
+                        use_grounded_vision=use_grounded_vision,
+                        context=router_context,
+                    ))
+                    all_raw_rows.extend(result.concept_rows)
+                    reviewed_tables += result.route.table_count
+                    unmatched_headers.update(result.unmatched_headers)
+                    extraction_warnings.extend(result.warnings)
+                    if result.context_only:
+                        page_has_semantic_rows = True
+                        if result.page_role == "context_only":
+                            context_only_pages.append(analysis["source_page"])
+                        else:
+                            ignored_pages.append(analysis["source_page"])
+                    if not result.concept_rows and result.rows:
+                        page_has_semantic_rows = True
+                        offset = len(semantic_rows)
+                        page_semantic_rows = result.canonical_dicts()
+                        if model_name:
+                            for row in page_semantic_rows:
+                                row["Model"] = model_name
+                        semantic_rows.extend(page_semantic_rows)
+                        page_semantic_confidence = [
+                            item.canonical_dict() for item in result.confidence
+                        ]
+                        if model_name:
+                            for row_confidence in page_semantic_confidence:
+                                row_confidence["Model"] = ConfidenceLevel.HIGH.value
+                        semantic_confidence.extend(page_semantic_confidence)
+                        semantic_review_indexes.extend(offset + index for index in result.review_row_indexes)
+                if is_drawing_context(page_context) and not page_has_semantic_rows:
+                    summary = context_summary_row(page_context, analysis["source_page"])
+                    description = str(summary.get("DESCRIPTION", "")).casefold() if summary else ""
+                    if summary and not any(str(row.get("DESCRIPTION", "")).casefold() == description for row in all_raw_rows):
+                        all_raw_rows.append(summary)
+                parse_progress.progress(parse_index / parse_total)
+            parse_status.success(f"Processed all {parse_total} page(s).")
+            mapping_context = {
+                "subcomponent_name": subcomponent_name,
+                "manufacturer": manufacturer_name,
+                "model": model_name,
+            }
+            if page_kind == "Table/list without positional drawing":
+                mapping_context["Drawing Page Without Pos.No"] = "Yes"
+            elif page_kind == "Drawing with position numbers":
+                mapping_context["Drawing Page With Pos.No"] = "Yes"
+            mapped_rows = map_to_template(
+                group_parts_list_rows(all_raw_rows),
+                component_name=component_name,
+                manual_pdf_name=manual_pdf_name,
+                context=mapping_context,
+            )
+            deterministic_rows = [
+                CanonicalSpareRow.model_validate(row).canonical_dict() for row in mapped_rows
+            ]
+            deterministic_confidence: list[dict] = []
+            deterministic_review: list[int] = []
+            for index, row in enumerate(deterministic_rows):
+                supplied = {
+                    field: ConfidenceLevel.HIGH
+                    for field in TEMPLATE_COLUMNS
+                    if row.get(field)
+                }
+                complete = ConfidenceScorer.complete(row, supplied)
+                deterministic_confidence.append(
+                    FieldConfidence.model_validate(complete).canonical_dict()
+                )
+                if ConfidenceScorer.needs_review(row, complete):
+                    deterministic_review.append(index)
+            mapped_rows = [*deterministic_rows, *semantic_rows]
+            mapped_rows, applied_feedback_rules = apply_rules_to_rows(
+                mapped_rows,
+                pdf_hash=source_hash,
+                manual_name=manual_pdf_name,
+            )
+            confidence_rows = [*deterministic_confidence, *semantic_confidence]
+            review_rows = [
+                *deterministic_review,
+                *(len(deterministic_rows) + index for index in semantic_review_indexes),
+            ]
+            st.session_state.mapped_rows = mapped_rows
+            st.session_state.confidence_rows = confidence_rows
+            st.session_state.review_rows = review_rows
+            st.session_state.extraction_warnings = extraction_warnings
+            st.session_state.applied_feedback_rules = applied_feedback_rules
+            st.session_state.context_only_pages = context_only_pages
+            st.session_state.ignored_pages = ignored_pages
+
+            # Ask only after extraction has identified genuine record rows.
+            # A page is unresolved when Textract found no explicit equipment
+            # context and its resulting value is merely the filename fallback.
+            explicit_context_by_page = {
+                str(analysis["source_page"]): bool(
+                    context.get("COMPONENT") or context.get("SUBCOMPONENT")
+                )
+                for analysis, context in zip(
+                    st.session_state.page_analyses, selected_page_contexts
+                )
+            }
+            missing_context_pages = _filename_fallback_record_pages(
+                mapped_rows,
+                explicit_context_by_page=explicit_context_by_page,
+                manual_pdf_name=manual_pdf_name,
+            )
+            if (
+                missing_context_pages
+                and not (component_name.strip() or subcomponent_name.strip())
+                and st.session_state.context_gate_approved_for != gate_signature
+            ):
+                st.session_state.context_gate_open = True
+            missing_manufacturer_pages = _missing_manufacturer_record_pages(mapped_rows)
+            if (
+                missing_manufacturer_pages
+                and not manufacturer_name.strip()
+                and st.session_state.manufacturer_gate_approved_for != gate_signature
+            ):
+                st.session_state.manufacturer_gate_open = True
+
+            bundle_path = Path("storage/processed") / f"{source_hash[:16]}_extraction.json"
+            bundle_path.parent.mkdir(parents=True, exist_ok=True)
+            bundle_path.write_text(json.dumps({
+                "source_filename": uploaded_file.name,
+                "source_sha256": source_hash,
+                "selected_pages": selected_pages,
+                "rows": mapped_rows,
+                "confidence": confidence_rows,
+                "review_row_indexes": review_rows,
+            }, indent=2, ensure_ascii=False), encoding="utf-8")
+            st.session_state.result_path = str(bundle_path)
+            st.session_state.unmatched_headers = sorted(unmatched_headers)
+            if unmatched_headers:
+                st.warning("Unrecognized headers retained for review: " + ", ".join(sorted(unmatched_headers)))
+            if extraction_warnings:
+                st.warning(" | ".join(sorted(set(extraction_warnings))))
+            if review_rows:
+                st.warning(f"{len(review_rows)} row(s) have missing identity or low-confidence fields and need review.")
+            st.success(f"Mapped {len(mapped_rows)} rows from {reviewed_tables} candidate tables.")
+            if st.session_state.context_gate_open:
+                _component_context_dialog(
+                    gate_signature=gate_signature,
+                    filename_suggestion=Path(manual_pdf_name).stem,
+                    missing_pages=missing_context_pages,
+                )
+            elif st.session_state.manufacturer_gate_open:
+                _manufacturer_context_dialog(
+                    gate_signature=gate_signature,
+                    missing_pages=missing_manufacturer_pages,
+                    selected_pages=selected_pages,
+                    total_pages=total_pages,
                 )
 
-                st.divider()
-                st.subheader("Run Textract Analysis")
+        if st.session_state.unmatched_headers:
+            with st.expander("Teach header mappings (optional)"):
+                learned = {}
+                choices = ["Keep as additional details", *sorted(HEADER_ALIASES)]
+                for header in st.session_state.unmatched_headers:
+                    selected = st.selectbox(header, choices, key=f"header_override_{header}")
+                    if selected != choices[0]:
+                        learned[header] = selected
+                if learned and st.button("Save learned header mappings"):
+                    register_header_overrides(learned)
+                    st.success("Mappings saved. Parse cached tables again; no OCR call is needed.")
 
-                corrected_page_count = get_page_count(st.session_state.corrected_pdf)
+    if st.session_state.context_only_pages:
+        st.info(
+            "Context-only pages used for document metadata; no spare rows emitted: "
+            + ", ".join(
+                str(page) for page in st.session_state.context_only_pages
+            )
+        )
+    if st.session_state.ignored_pages:
+        st.info(
+            "Ignored non-record pages: "
+            + ", ".join(str(page) for page in st.session_state.ignored_pages)
+        )
 
-                if corrected_page_count == 1:
-                    if st.button("Send to Textract"):
-                        with st.spinner("Calling Textract API..."):
-                            try:
-                                response = analyze_single_page_bytes(st.session_state.corrected_pdf)
-                                st.success("Textract analysis complete!")
+    if st.session_state.mapped_rows:
+        st.subheader("Review and export")
+        st.caption(
+            "Component and Sub Component are inferred automatically. Review the results below "
+            "and edit them only when necessary."
+        )
+        if st.session_state.review_rows:
+            st.warning(
+                "Review recommended for output row(s): "
+                + ", ".join(str(index + 1) for index in st.session_state.review_rows)
+            )
+        frame = pd.DataFrame(st.session_state.mapped_rows, columns=TEMPLATE_COLUMNS)
+        editor_digest = hashlib.sha256(
+            json.dumps(st.session_state.mapped_rows, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:12]
+        edited = st.data_editor(
+            frame,
+            num_rows="dynamic",
+            use_container_width=True,
+            disabled=["Extracted Pdf name if required"],
+            key=f"parts_editor_{PIPELINE_VERSION}_{editor_digest}",
+        )
+        edited["Extracted Pdf name if required"] = edited["Sub Component Name"].map(
+            _extracted_pdf_name_for
+        )
+        # Pandas represents empty editor cells as NaN. Reapply the canonical
+        # contract so every export route removes NaN literals, repairs OCR
+        # word splits, and normalizes identifier spacing consistently.
+        edited_rows = [
+            CanonicalSpareRow.model_validate(row).canonical_dict()
+            for row in edited.to_dict(orient="records")
+        ]
+        extraction_bundle = {
+            "source_filename": uploaded_file.name,
+            "source_sha256": source_hash,
+            "selected_pages": st.session_state.selected_pages,
+            "rows": edited_rows,
+            "confidence": st.session_state.confidence_rows,
+            "review_row_indexes": st.session_state.review_rows,
+        }
+        st.download_button(
+            "Download extraction JSON",
+            data=json.dumps(extraction_bundle, indent=2, ensure_ascii=False),
+            file_name=f"{Path(uploaded_file.name).stem}_extraction.json",
+            mime="application/json",
+        )
+        if st.session_state.applied_feedback_rules:
+            st.info(
+                f"Applied {len(st.session_state.applied_feedback_rules)} feedback rule(s) "
+                "to this output."
+            )
 
-                                # Show raw JSON (collapsible)
-                                with st.expander("Raw Textract Response (JSON)"):
-                                    st.json(response)
-
-                                # Extract and show detected tables/forms summary
-                                blocks = response.get("Blocks", [])
-                                table_count = sum(1 for b in blocks if b["BlockType"] == "TABLE")
-                                line_count = sum(1 for b in blocks if b["BlockType"] == "LINE")
-
-                                st.metric("Tables detected", table_count)
-                                st.metric("Text lines detected", line_count)
-
-                            except Exception as e:
-                                st.error(f"Textract call failed: {e}")
-                else:
-                    st.warning(
-                        f"Corrected PDF has {corrected_page_count} pages. "
-                        "Sync Textract API supports only 1 page at a time. "
-                        "Multi-page async flow (S3 + start_document_analysis) coming next."
+        with st.expander("Feedback and reusable rules", expanded=False):
+            st.caption(
+                "Save positive/negative feedback. Negative feedback can optionally become "
+                "an approved deterministic rule for future runs."
+            )
+            active_rule_count = len(load_rules())
+            st.write(f"Approved reusable rules available: {active_rule_count}")
+            with st.form("extraction_feedback_form"):
+                feedback_type = st.radio(
+                    "Feedback type",
+                    ("Positive", "Negative"),
+                    horizontal=True,
+                )
+                feedback_page = st.text_input(
+                    "Page No (optional)",
+                    value="",
+                    placeholder="e.g. 14",
+                )
+                feedback_row = st.number_input(
+                    "Output row number (optional, 1-based)",
+                    min_value=0,
+                    max_value=max(0, len(edited_rows)),
+                    value=0,
+                    step=1,
+                    help="Use 0 when feedback is about the whole output/page.",
+                )
+                feedback_field = st.selectbox(
+                    "Field (optional)",
+                    ["", *TEMPLATE_COLUMNS],
+                )
+                default_wrong_value = ""
+                if (
+                    feedback_row
+                    and feedback_field
+                    and 1 <= int(feedback_row) <= len(edited_rows)
+                ):
+                    default_wrong_value = str(
+                        edited_rows[int(feedback_row) - 1].get(feedback_field) or ""
                     )
-        else:
-            st.error("No valid pages found in the given range.")
+                wrong_value = st.text_input(
+                    "Wrong/current value (for negative feedback)",
+                    value=default_wrong_value,
+                )
+                correct_value = st.text_input(
+                    "Correct value (for negative feedback)",
+                    value="",
+                )
+                notes = st.text_area(
+                    "Notes",
+                    placeholder="Example: Manufacturer was hallucinated; use title-block maker from previous page.",
+                )
+                scope_choice = st.selectbox(
+                    "Apply reusable rule to",
+                    (
+                        "This PDF only",
+                        "Same manual name",
+                        "All PDFs",
+                    ),
+                    help="Keep this as 'This PDF only' unless the correction is truly reusable.",
+                )
+                create_rule = st.checkbox(
+                    "Create approved reusable correction rule",
+                    value=False,
+                    disabled=feedback_type != "Negative",
+                )
+                submitted_feedback = st.form_submit_button("Save feedback")
+
+            if submitted_feedback:
+                scope_map = {
+                    "This PDF only": "pdf",
+                    "Same manual name": "manual",
+                    "All PDFs": "global",
+                }
+                feedback_entry = append_feedback({
+                    "feedback_type": feedback_type.casefold(),
+                    "source_filename": uploaded_file.name,
+                    "source_sha256": source_hash,
+                    "manual_name": manual_pdf_name,
+                    "selected_pages": st.session_state.selected_pages,
+                    "page_no": feedback_page,
+                    "row_no": int(feedback_row or 0),
+                    "field_name": feedback_field,
+                    "wrong_value": wrong_value,
+                    "correct_value": correct_value,
+                    "notes": notes,
+                })
+                saved_rule = None
+                if create_rule:
+                    if not feedback_field or not correct_value.strip():
+                        st.warning(
+                            "Feedback saved, but rule was not created because field and "
+                            "correct value are required."
+                        )
+                    else:
+                        rule = build_correction_rule(
+                            field_name=feedback_field,
+                            wrong_value=wrong_value,
+                            correct_value=correct_value,
+                            scope=scope_map[scope_choice],
+                            pdf_hash=source_hash,
+                            manual_name=manual_pdf_name,
+                            page_no=feedback_page,
+                            notes=notes,
+                        )
+                        saved_rule = save_rule(rule)
+                if saved_rule:
+                    st.success(
+                        f"Feedback saved and reusable rule created: {saved_rule['id']}. "
+                        "Parse again to apply it automatically."
+                    )
+                else:
+                    st.success(f"Feedback saved: {feedback_entry['id']}")
+
+        reviewed_workbook = st.file_uploader(
+            "Optional reviewed XLSX/XLSM for per-field accuracy",
+            type=["xlsx", "xlsm"],
+            key="ground_truth",
+        )
+        if reviewed_workbook and st.button("Calculate accuracy"):
+            temporary = Path("storage/processed") / f"ground_truth_{hashlib.sha256(reviewed_workbook.getvalue()).hexdigest()[:12]}{Path(reviewed_workbook.name).suffix}"
+            temporary.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_bytes(reviewed_workbook.getvalue())
+            expected_rows = load_template_rows(temporary, pages=st.session_state.selected_pages)
+            report = evaluate_rows(edited_rows, expected_rows)
+            st.metric("Row F1", f"{report['row_f1']:.1%}")
+            st.dataframe(pd.DataFrame(report["fields"]).T, use_container_width=True)
+
+        if st.button("Write to XLSM template"):
+            output_workbook_name = f"{Path(uploaded_file.name).stem}.xlsm"
+            output_path = write_rows_to_xlsm(
+                template_path="format/templates/master_template.xlsm",
+                output_path=Path("storage/processed") / output_workbook_name,
+                rows=edited_rows,
+            )
+            with open(output_path, "rb") as handle:
+                st.download_button(
+                    "Download updated XLSM",
+                    data=handle.read(),
+                    file_name=output_workbook_name,
+                    mime="application/vnd.ms-excel.sheet.macroEnabled.12",
+                )

@@ -14,6 +14,8 @@ __pycache__/
 storage/uploads/*
 storage/processed/*
 storage/textract_output/*
+storage/header_overrides.json
+storage/*.sqlite3*
 !storage/uploads/.gitkeep
 !storage/processed/.gitkeep
 !storage/textract_output/.gitkeep
