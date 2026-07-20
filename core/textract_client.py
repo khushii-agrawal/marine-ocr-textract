@@ -12,13 +12,16 @@ from core.ocr_cache import OCRCache
 
 load_dotenv()
 
-AWS_PROFILE = os.getenv("AWS_PROFILE", "ocr-textract-test")
+AWS_PROFILE = os.getenv("AWS_PROFILE")
 AWS_REGION = os.getenv("AWS_REGION", "ap-south-1")
 FEATURES = ("TABLES", "FORMS")
 
 
 def get_textract_client():
-    session = boto3.Session(profile_name=AWS_PROFILE, region_name=AWS_REGION)
+    kwargs = {"region_name": AWS_REGION}
+    if AWS_PROFILE:
+        kwargs["profile_name"] = AWS_PROFILE
+    session = boto3.Session(**kwargs)
     return session.client("textract")
 
 

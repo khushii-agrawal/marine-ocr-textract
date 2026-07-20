@@ -20,6 +20,7 @@ from core.feedback_store import (
     save_rule,
 )
 from core.field_mapper import group_parts_list_rows, map_to_template
+from core.object_storage import get_object_storage, safe_filename
 from core.ocr_cache import OCRCache
 from core.ocr_preprocessor import prepare_page_for_ocr
 from core.page_parser import manual_name_from_scoped_filename, page_expression_from_filename, parse_page_range
@@ -32,8 +33,78 @@ from core.textract_client import FEATURES, analyze_single_page_cached
 from core.xlsm_writer import write_rows_to_xlsm
 
 
-st.set_page_config(page_title="Marine OCR", layout="wide")
-st.title("Marine OCR — page-scoped extraction")
+st.set_page_config(page_title="Pisces ER1 | Marine OCR", layout="wide")
+APP_ROOT = Path(__file__).resolve().parent
+LOGO_PATH = APP_ROOT / "assets" / "pisces-er1-logo.png"
+
+st.markdown(
+    """
+    <style>
+        .block-container { max-width: 1180px; padding-top: 2rem; padding-bottom: 3rem; }
+        [data-testid="stHeader"] { background: rgba(255, 255, 255, 0.92); }
+        .brand-eyebrow {
+            color: #b54708; font-size: 0.8rem; font-weight: 800;
+            letter-spacing: 0.09em; text-transform: uppercase; margin: 0 0 0.5rem;
+        }
+        .brand-title {
+            color: #101828; font-size: 2.8rem; font-weight: 800; letter-spacing: -0.035em;
+            line-height: 1.05; margin: 0;
+        }
+        .brand-copy { color: #344054; font-size: 1.08rem; line-height: 1.55; margin: 0.75rem 0 0; }
+        .workflow-label {
+            color: #344054; font-size: 0.82rem; font-weight: 700;
+            letter-spacing: 0.08em; text-transform: uppercase; margin: 1.75rem 0 0.55rem;
+        }
+        .workflow-steps { display: flex; gap: 0.75rem; margin-bottom: 1.6rem; }
+        .workflow-step {
+            align-items: center; background: #f8fafc; border: 1px solid #e5eaf0;
+            border-radius: 12px; display: flex; flex: 1; gap: 0.7rem; min-height: 72px;
+            padding: 0.8rem 1rem;
+        }
+        .step-number {
+            align-items: center; background: #f15a24; border-radius: 999px; color: white;
+            display: flex; flex: 0 0 28px; font-size: 0.82rem; font-weight: 750;
+            height: 28px; justify-content: center;
+        }
+        .step-title { color: #182230; font-size: 0.9rem; font-weight: 700; margin: 0; }
+        .step-copy { color: #667085; font-size: 0.78rem; line-height: 1.3; margin: 0.12rem 0 0; }
+        [data-testid="stFileUploader"] {
+            background: #fbfcfe; border: 1px solid #dce3eb; border-radius: 12px; padding: 0.75rem;
+        }
+        .stButton > button[kind="primary"] { background: #f15a24; border-color: #f15a24; }
+        .stButton > button[kind="primary"]:hover { background: #d94815; border-color: #d94815; }
+        @media (max-width: 740px) {
+            .brand-title { font-size: 2rem; }
+            .workflow-steps { flex-direction: column; }
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+brand_logo, brand_copy = st.columns([1.1, 2.9], vertical_alignment="center")
+with brand_logo:
+    if LOGO_PATH.exists():
+        st.image(str(LOGO_PATH), width="stretch")
+with brand_copy:
+    st.markdown('<p class="brand-eyebrow">Marine OCR workspace</p>', unsafe_allow_html=True)
+    st.markdown('<div class="brand-title" role="heading" aria-level="1">Marine parts extraction</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="brand-copy">Turn manufacturer manuals into review-ready spare-parts data in three clear steps.</p>',
+        unsafe_allow_html=True,
+    )
+
+st.markdown(
+    """
+    <div class="workflow-label">How it works</div>
+    <div class="workflow-steps">
+        <div class="workflow-step"><span class="step-number">1</span><div><p class="step-title">Upload manual</p><p class="step-copy">Choose the source PDF.</p></div></div>
+        <div class="workflow-step"><span class="step-number">2</span><div><p class="step-title">Select pages</p><p class="step-copy">Confirm the exact page range.</p></div></div>
+        <div class="workflow-step"><span class="step-number">3</span><div><p class="step-title">Extract and review</p><p class="step-copy">Run OCR, check results, then export.</p></div></div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 PIPELINE_VERSION = "2026-07-07-manufacturer-range-gate-v1"
 
@@ -94,16 +165,139 @@ def _rewrite_result_bundle() -> None:
     if not result_path:
         return
     try:
-        path = Path(result_path)
-        if not path.exists():
-            return
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        storage = get_object_storage()
+        payload = storage.read_json(result_path)
         payload["rows"] = st.session_state.mapped_rows
         payload["confidence"] = st.session_state.confidence_rows
         payload["review_row_indexes"] = st.session_state.review_rows
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        storage.overwrite_json(result_path, payload)
     except (OSError, json.JSONDecodeError):
         return
+
+
+def _bundle_key_for_token(token: str) -> str:
+    cleaned = "".join(character for character in str(token or "") if character.isalnum())
+    return f"processed/{cleaned[:16]}/{cleaned[:16]}_extraction.json"
+
+
+def _load_result_bundle(location: str) -> bool:
+    try:
+        payload = get_object_storage().read_json(location)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    rows = payload.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return False
+    source_filename = str(payload.get("source_filename") or "restored_manual.pdf")
+    st.session_state.source_filename = source_filename
+    st.session_state.source_hash = str(payload.get("source_sha256") or "")
+    st.session_state.selected_pages = list(payload.get("selected_pages") or [])
+    st.session_state.mapped_rows = [row for row in rows if isinstance(row, dict)]
+    st.session_state.confidence_rows = list(payload.get("confidence") or [])
+    st.session_state.review_rows = list(payload.get("review_row_indexes") or [])
+    st.session_state.unmatched_headers = list(payload.get("unmatched_headers") or [])
+    st.session_state.extraction_warnings = list(payload.get("extraction_warnings") or [])
+    st.session_state.applied_feedback_rules = list(payload.get("applied_feedback_rules") or [])
+    st.session_state.context_only_pages = list(payload.get("context_only_pages") or [])
+    st.session_state.ignored_pages = list(payload.get("ignored_pages") or [])
+    st.session_state.manual_pdf_name = str(
+        payload.get("manual_pdf_name")
+        or manual_name_from_scoped_filename(source_filename)
+    )
+    st.session_state.result_path = location
+    return True
+
+
+def _restore_from_query_params() -> None:
+    if st.session_state.mapped_rows:
+        return
+    token = st.query_params.get("resume", "")
+    if isinstance(token, list):
+        token = token[0] if token else ""
+    token = str(token or "").strip()
+    if not token:
+        return
+    location = get_object_storage().location_for(_bundle_key_for_token(token))
+    if _load_result_bundle(location):
+        st.info("Restored your saved extraction after refresh/back navigation.")
+
+
+def _render_restored_result() -> None:
+    source_filename = st.session_state.get("source_filename") or "manual.pdf"
+    source_hash = st.session_state.get("source_hash") or hashlib.sha256(
+        str(source_filename).encode("utf-8")
+    ).hexdigest()
+    st.subheader("Review and export")
+    st.caption(
+        "This result was restored from saved storage. You can continue review, "
+        "download JSON, or write the XLSM without re-running OCR."
+    )
+    if st.session_state.review_rows:
+        st.warning(
+            "Review recommended for output row(s): "
+            + ", ".join(str(index + 1) for index in st.session_state.review_rows)
+        )
+    frame = pd.DataFrame(st.session_state.mapped_rows, columns=TEMPLATE_COLUMNS)
+    editor_digest = hashlib.sha256(
+        json.dumps(st.session_state.mapped_rows, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:12]
+    edited = st.data_editor(
+        frame,
+        num_rows="dynamic",
+        width="stretch",
+        disabled=["Extracted Pdf name if required"],
+        key=f"restored_parts_editor_{PIPELINE_VERSION}_{editor_digest}",
+    )
+    edited["Extracted Pdf name if required"] = edited["Sub Component Name"].map(
+        _extracted_pdf_name_for
+    )
+    edited_rows = [
+        CanonicalSpareRow.model_validate(row).canonical_dict()
+        for row in edited.to_dict(orient="records")
+    ]
+    if st.button("Save reviewed changes"):
+        st.session_state.mapped_rows = edited_rows
+        _rewrite_result_bundle()
+        st.success("Reviewed changes saved. Refresh/back will restore this version.")
+
+    extraction_bundle = {
+        "source_filename": source_filename,
+        "source_sha256": source_hash,
+        "selected_pages": st.session_state.selected_pages,
+        "rows": edited_rows,
+        "confidence": st.session_state.confidence_rows,
+        "review_row_indexes": st.session_state.review_rows,
+    }
+    st.download_button(
+        "Download extraction JSON",
+        data=json.dumps(extraction_bundle, indent=2, ensure_ascii=False),
+        file_name=f"{Path(source_filename).stem}_extraction.json",
+        mime="application/json",
+    )
+
+    if st.button("Write to XLSM template", key="restored_write_xlsm"):
+        output_workbook_name = f"{Path(source_filename).stem}.xlsm"
+        output_path = write_rows_to_xlsm(
+            template_path="format/templates/master_template.xlsm",
+            output_path=Path("storage/processed") / output_workbook_name,
+            rows=edited_rows,
+        )
+        try:
+            output_location = get_object_storage().put_file(
+                f"processed/{source_hash[:16]}/{output_workbook_name}",
+                output_path,
+                content_type="application/vnd.ms-excel.sheet.macroEnabled.12",
+            )
+            st.caption(f"Stored workbook: {output_location}")
+        except Exception as error:
+            st.warning(f"Workbook created locally, but could not save it to configured storage: {error}")
+        with open(output_path, "rb") as handle:
+            st.download_button(
+                "Download updated XLSM",
+                data=handle.read(),
+                file_name=output_workbook_name,
+                mime="application/vnd.ms-excel.sheet.macroEnabled.12",
+            )
 
 
 @st.dialog("Component information not found")
@@ -254,11 +448,6 @@ def get_extraction_router(pipeline_version: str) -> ExtractionRouter:
 
 
 hybrid_router = get_extraction_router(PIPELINE_VERSION)
-st.caption(
-    "Gemini semantic fallback: enabled"
-    if hybrid_router.gemini.configured
-    else "Gemini semantic fallback: disabled (set GEMINI_API_KEY); deterministic extraction remains active"
-)
 
 for key, default in {
     "source_hash": "",
@@ -279,6 +468,9 @@ for key, default in {
     "parse_requested": False,
     "context_only_pages": [],
     "ignored_pages": [],
+    "source_upload_uri": "",
+    "source_filename": "",
+    "manual_pdf_name": "",
 }.items():
     st.session_state.setdefault(key, default)
 
@@ -299,14 +491,27 @@ if st.session_state.get("pipeline_version") != PIPELINE_VERSION:
     st.session_state.parse_requested = False
     st.session_state.context_only_pages = []
     st.session_state.ignored_pages = []
+    st.session_state.source_upload_uri = ""
+    st.session_state.source_filename = ""
+    st.session_state.manual_pdf_name = ""
     st.session_state.pipeline_version = PIPELINE_VERSION
 
-uploaded_file = st.file_uploader("Upload manufacturer manual (PDF)", type=["pdf"])
+storage = get_object_storage()
+_restore_from_query_params()
+uploaded_file = st.file_uploader(
+    "Step 1 — Upload a manufacturer manual (PDF)",
+    type=["pdf"],
+    help="Upload the manufacturer manual you want to convert into spare-parts data.",
+)
+if not uploaded_file:
+    st.info("Start with Step 1: upload a PDF manual. You will then choose pages before any OCR runs.")
 if uploaded_file:
     file_bytes = uploaded_file.getvalue()
     source_hash = hashlib.sha256(file_bytes).hexdigest()
     if source_hash != st.session_state.source_hash:
         st.session_state.source_hash = source_hash
+        st.session_state.source_filename = uploaded_file.name
+        st.session_state.manual_pdf_name = manual_name_from_scoped_filename(uploaded_file.name)
         st.session_state.corrected_pdf = None
         st.session_state.selected_pages = []
         st.session_state.page_analyses = []
@@ -324,18 +529,34 @@ if uploaded_file:
         st.session_state.parse_requested = False
         st.session_state.context_only_pages = []
         st.session_state.ignored_pages = []
+        st.session_state.source_upload_uri = ""
         for key in (
             "component_override", "subcomponent_override", "manufacturer_override",
             "model_override",
             "pending_component_override", "pending_subcomponent_override",
         ):
             st.session_state.pop(key, None)
+        try:
+            st.session_state.source_upload_uri = storage.put_bytes(
+                f"uploads/{source_hash[:16]}/{safe_filename(uploaded_file.name, 'manual.pdf')}",
+                file_bytes,
+                content_type="application/pdf",
+                metadata={
+                    "source-sha256": source_hash,
+                    "source-filename": safe_filename(uploaded_file.name, "manual.pdf"),
+                },
+            )
+        except Exception as error:
+            st.error(f"Could not save uploaded PDF to configured storage: {error}")
+            st.stop()
+    if st.session_state.source_upload_uri:
+        st.caption(f"Stored source PDF: {st.session_state.source_upload_uri}")
 
     total_pages = get_page_count(file_bytes)
     filename_expression = page_expression_from_filename(uploaded_file.name)
     st.info(f"Manual: {total_pages} pages. Filename page scope: {filename_expression or 'not present'}")
     page_input = st.text_input(
-        "Pages to extract",
+        "Step 2 — Choose pages to extract",
         value=filename_expression,
         placeholder="1,3,5-8",
         help="A 'Pg ...' list in the filename is filled automatically; you can correct it before processing.",
@@ -352,10 +573,18 @@ if uploaded_file:
         if valid_pages:
             st.success(f"Only these {len(valid_pages)} pages will be processed: {valid_pages}")
 
-            if st.button("Extract selected pages & fix rotation"):
+            if st.button("Prepare selected pages", type="primary"):
                 with st.spinner("Preparing selected pages..."):
                     selected_pdf = extract_pages(file_bytes, valid_pages)
                     st.session_state.corrected_pdf = correct_pdf_rotation(selected_pdf)
+                    try:
+                        storage.put_bytes(
+                            f"processed/{source_hash[:16]}/selected_corrected.pdf",
+                            st.session_state.corrected_pdf,
+                            content_type="application/pdf",
+                        )
+                    except Exception as error:
+                        st.warning(f"Prepared pages locally, but could not save corrected PDF: {error}")
                     st.session_state.selected_pages = valid_pages
                     st.session_state.page_analyses = []
                     st.session_state.mapped_rows = []
@@ -398,7 +627,9 @@ if uploaded_file:
         )
         st.caption(f"OCR cache: {cached_count}/{len(page_documents)} pages already saved; only misses call AWS.")
 
-        if st.button(f"Analyze {len(page_documents)} selected page(s) with Textract"):
+        st.markdown("### Step 3 — Run OCR and build the parts table")
+        st.caption("The selected pages are ready. Run the analysis, then review the mapped rows before export.")
+        if st.button(f"Analyze {len(page_documents)} selected page(s) with Textract", type="primary"):
             progress = st.progress(0)
             analyses = []
             for offset, (source_page, page_bytes) in enumerate(zip(selected_pages, page_documents), start=1):
@@ -427,15 +658,6 @@ if uploaded_file:
             st.success(f"Completed {len(analyses)} pages ({hits} cache hits, {len(analyses) - hits} new AWS calls).")
 
     if st.session_state.page_analyses:
-        with st.expander("Page header/footer audit"):
-            for analysis in st.session_state.page_analyses:
-                context = infer_page_context(analysis["response"])
-                st.write({
-                    "page": analysis["source_page"],
-                    "top": context.get("_top_lines", []),
-                    "bottom": context.get("_bottom_lines", []),
-                })
-
         st.subheader("Parts/drawing table mapping")
         with st.expander("Emergency overrides", expanded=False):
             st.caption(
@@ -456,8 +678,9 @@ if uploaded_file:
             )
         manual_pdf_name = st.text_input(
             "Manual PDF name for template",
-            value=manual_name_from_scoped_filename(uploaded_file.name),
+            value=st.session_state.manual_pdf_name or manual_name_from_scoped_filename(uploaded_file.name),
         )
+        st.session_state.manual_pdf_name = manual_pdf_name
         page_kind = st.selectbox(
             "Page classification",
             ("Auto", "Table/list without positional drawing", "Drawing with position numbers"),
@@ -667,17 +890,23 @@ if uploaded_file:
             ):
                 st.session_state.manufacturer_gate_open = True
 
-            bundle_path = Path("storage/processed") / f"{source_hash[:16]}_extraction.json"
-            bundle_path.parent.mkdir(parents=True, exist_ok=True)
-            bundle_path.write_text(json.dumps({
+            bundle_location = storage.put_json(f"processed/{source_hash[:16]}/{source_hash[:16]}_extraction.json", {
                 "source_filename": uploaded_file.name,
                 "source_sha256": source_hash,
+                "manual_pdf_name": manual_pdf_name,
+                "pipeline_version": PIPELINE_VERSION,
                 "selected_pages": selected_pages,
                 "rows": mapped_rows,
                 "confidence": confidence_rows,
                 "review_row_indexes": review_rows,
-            }, indent=2, ensure_ascii=False), encoding="utf-8")
-            st.session_state.result_path = str(bundle_path)
+                "unmatched_headers": sorted(unmatched_headers),
+                "extraction_warnings": extraction_warnings,
+                "applied_feedback_rules": applied_feedback_rules,
+                "context_only_pages": context_only_pages,
+                "ignored_pages": ignored_pages,
+            })
+            st.session_state.result_path = bundle_location
+            st.query_params["resume"] = source_hash[:16]
             st.session_state.unmatched_headers = sorted(unmatched_headers)
             if unmatched_headers:
                 st.warning("Unrecognized headers retained for review: " + ", ".join(sorted(unmatched_headers)))
@@ -743,7 +972,7 @@ if uploaded_file:
         edited = st.data_editor(
             frame,
             num_rows="dynamic",
-            use_container_width=True,
+            width="stretch",
             disabled=["Extracted Pdf name if required"],
             key=f"parts_editor_{PIPELINE_VERSION}_{editor_digest}",
         )
@@ -757,6 +986,10 @@ if uploaded_file:
             CanonicalSpareRow.model_validate(row).canonical_dict()
             for row in edited.to_dict(orient="records")
         ]
+        if st.button("Save reviewed changes"):
+            st.session_state.mapped_rows = edited_rows
+            _rewrite_result_bundle()
+            st.success("Reviewed changes saved. Refresh/back will restore this version.")
         extraction_bundle = {
             "source_filename": uploaded_file.name,
             "source_sha256": source_hash,
@@ -899,10 +1132,18 @@ if uploaded_file:
             temporary = Path("storage/processed") / f"ground_truth_{hashlib.sha256(reviewed_workbook.getvalue()).hexdigest()[:12]}{Path(reviewed_workbook.name).suffix}"
             temporary.parent.mkdir(parents=True, exist_ok=True)
             temporary.write_bytes(reviewed_workbook.getvalue())
+            try:
+                storage.put_bytes(
+                    f"processed/{source_hash[:16]}/{temporary.name}",
+                    reviewed_workbook.getvalue(),
+                    content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            except Exception as error:
+                st.warning(f"Could not save reviewed workbook to configured storage: {error}")
             expected_rows = load_template_rows(temporary, pages=st.session_state.selected_pages)
             report = evaluate_rows(edited_rows, expected_rows)
             st.metric("Row F1", f"{report['row_f1']:.1%}")
-            st.dataframe(pd.DataFrame(report["fields"]).T, use_container_width=True)
+            st.dataframe(pd.DataFrame(report["fields"]).T, width="stretch")
 
         if st.button("Write to XLSM template"):
             output_workbook_name = f"{Path(uploaded_file.name).stem}.xlsm"
@@ -911,6 +1152,15 @@ if uploaded_file:
                 output_path=Path("storage/processed") / output_workbook_name,
                 rows=edited_rows,
             )
+            try:
+                output_location = storage.put_file(
+                    f"processed/{source_hash[:16]}/{output_workbook_name}",
+                    output_path,
+                    content_type="application/vnd.ms-excel.sheet.macroEnabled.12",
+                )
+                st.caption(f"Stored workbook: {output_location}")
+            except Exception as error:
+                st.warning(f"Workbook created locally, but could not save it to configured storage: {error}")
             with open(output_path, "rb") as handle:
                 st.download_button(
                     "Download updated XLSM",
@@ -918,3 +1168,6 @@ if uploaded_file:
                     file_name=output_workbook_name,
                     mime="application/vnd.ms-excel.sheet.macroEnabled.12",
                 )
+
+if not uploaded_file and st.session_state.mapped_rows:
+    _render_restored_result()
