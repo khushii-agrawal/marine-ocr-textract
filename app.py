@@ -41,38 +41,75 @@ st.markdown(
     """
     <style>
         .block-container { max-width: 1180px; padding-top: 2rem; padding-bottom: 3rem; }
-        [data-testid="stHeader"] { background: rgba(255, 255, 255, 0.92); }
         .brand-eyebrow {
-            color: #b54708; font-size: 0.8rem; font-weight: 800;
+            color: var(--st-primary-color, var(--primary-color, currentColor));
+            font-size: 0.8rem; font-weight: 800;
             letter-spacing: 0.09em; text-transform: uppercase; margin: 0 0 0.5rem;
         }
         .brand-title {
-            color: #101828; font-size: 2.8rem; font-weight: 800; letter-spacing: -0.035em;
+            color: var(--st-text-color, var(--text-color, inherit));
+            font-size: 2.8rem; font-weight: 800; letter-spacing: -0.035em;
             line-height: 1.05; margin: 0;
         }
-        .brand-copy { color: #344054; font-size: 1.08rem; line-height: 1.55; margin: 0.75rem 0 0; }
+        .brand-copy {
+            color: var(--st-text-color, var(--text-color, inherit));
+            font-size: 1.08rem; line-height: 1.55; margin: 0.75rem 0 0;
+        }
         .workflow-label {
-            color: #344054; font-size: 0.82rem; font-weight: 700;
+            color: var(--st-text-color, var(--text-color, inherit));
+            font-size: 0.82rem; font-weight: 700;
             letter-spacing: 0.08em; text-transform: uppercase; margin: 1.75rem 0 0.55rem;
         }
         .workflow-steps { display: flex; gap: 0.75rem; margin-bottom: 1.6rem; }
         .workflow-step {
-            align-items: center; background: #f8fafc; border: 1px solid #e5eaf0;
+            align-items: center;
+            background: var(--st-secondary-background-color, var(--secondary-background-color, transparent));
+            border: 1px solid var(--st-border-color, var(--border-color, currentColor));
             border-radius: 12px; display: flex; flex: 1; gap: 0.7rem; min-height: 72px;
             padding: 0.8rem 1rem;
         }
         .step-number {
-            align-items: center; background: #f15a24; border-radius: 999px; color: white;
+            align-items: center;
+            background: var(--st-primary-color, var(--primary-color, transparent));
+            border: 1px solid var(--st-primary-color, var(--primary-color, currentColor));
+            border-radius: 999px;
+            color: var(--st-background-color, var(--background-color, inherit));
             display: flex; flex: 0 0 28px; font-size: 0.82rem; font-weight: 750;
             height: 28px; justify-content: center;
         }
-        .step-title { color: #182230; font-size: 0.9rem; font-weight: 700; margin: 0; }
-        .step-copy { color: #667085; font-size: 0.78rem; line-height: 1.3; margin: 0.12rem 0 0; }
-        [data-testid="stFileUploader"] {
-            background: #fbfcfe; border: 1px solid #dce3eb; border-radius: 12px; padding: 0.75rem;
+        .step-title {
+            color: var(--st-text-color, var(--text-color, inherit));
+            font-size: 0.9rem; font-weight: 700; margin: 0;
         }
-        .stButton > button[kind="primary"] { background: #f15a24; border-color: #f15a24; }
-        .stButton > button[kind="primary"]:hover { background: #d94815; border-color: #d94815; }
+        .step-copy {
+            color: var(--st-text-color, var(--text-color, inherit));
+            font-size: 0.78rem; line-height: 1.3; margin: 0.12rem 0 0;
+        }
+        [data-testid="stFileUploader"] {
+            background: var(--st-secondary-background-color, var(--secondary-background-color, transparent));
+            border: 1px solid var(--st-border-color, var(--border-color, currentColor));
+            border-radius: 12px; padding: 0.75rem;
+        }
+        .stButton > button:not(:disabled),
+        .stFormSubmitButton > button:not(:disabled),
+        .stDownloadButton > button:not(:disabled) {
+            background: #f15a24;
+            border-color: #f15a24;
+            color: #ffffff;
+        }
+        .stButton > button:not(:disabled):hover,
+        .stFormSubmitButton > button:not(:disabled):hover,
+        .stDownloadButton > button:not(:disabled):hover {
+            background: #d94815;
+            border-color: #d94815;
+            color: #ffffff;
+        }
+        .stButton > button:not(:disabled):focus-visible,
+        .stFormSubmitButton > button:not(:disabled):focus-visible,
+        .stDownloadButton > button:not(:disabled):focus-visible {
+            box-shadow: 0 0 0 2px var(--st-background-color, var(--background-color, Canvas)),
+                0 0 0 4px #f15a24;
+        }
         @media (max-width: 740px) {
             .brand-title { font-size: 2rem; }
             .workflow-steps { flex-direction: column; }
@@ -230,7 +267,7 @@ def _render_restored_result() -> None:
     st.subheader("Review and export")
     st.caption(
         "This result was restored from saved storage. You can continue review, "
-        "download JSON, or write the XLSM without re-running OCR."
+        "or write the XLSM without re-running OCR."
     )
     if st.session_state.review_rows:
         st.warning(
@@ -259,21 +296,6 @@ def _render_restored_result() -> None:
         st.session_state.mapped_rows = edited_rows
         _rewrite_result_bundle()
         st.success("Reviewed changes saved. Refresh/back will restore this version.")
-
-    extraction_bundle = {
-        "source_filename": source_filename,
-        "source_sha256": source_hash,
-        "selected_pages": st.session_state.selected_pages,
-        "rows": edited_rows,
-        "confidence": st.session_state.confidence_rows,
-        "review_row_indexes": st.session_state.review_rows,
-    }
-    st.download_button(
-        "Download extraction JSON",
-        data=json.dumps(extraction_bundle, indent=2, ensure_ascii=False),
-        file_name=f"{Path(source_filename).stem}_extraction.json",
-        mime="application/json",
-    )
 
     if st.button("Write to XLSM template", key="restored_write_xlsm"):
         output_workbook_name = f"{Path(source_filename).stem}.xlsm"
@@ -709,7 +731,7 @@ if uploaded_file:
             ).encode("utf-8")
         ).hexdigest()[:16]
 
-        if st.button("Infer fields and parse cached pages"):
+        if st.button("Process"):
             st.session_state.parse_requested = True
 
         should_parse = bool(st.session_state.parse_requested)
@@ -990,20 +1012,6 @@ if uploaded_file:
             st.session_state.mapped_rows = edited_rows
             _rewrite_result_bundle()
             st.success("Reviewed changes saved. Refresh/back will restore this version.")
-        extraction_bundle = {
-            "source_filename": uploaded_file.name,
-            "source_sha256": source_hash,
-            "selected_pages": st.session_state.selected_pages,
-            "rows": edited_rows,
-            "confidence": st.session_state.confidence_rows,
-            "review_row_indexes": st.session_state.review_rows,
-        }
-        st.download_button(
-            "Download extraction JSON",
-            data=json.dumps(extraction_bundle, indent=2, ensure_ascii=False),
-            file_name=f"{Path(uploaded_file.name).stem}_extraction.json",
-            mime="application/json",
-        )
         if st.session_state.applied_feedback_rules:
             st.info(
                 f"Applied {len(st.session_state.applied_feedback_rules)} feedback rule(s) "
@@ -1123,27 +1131,32 @@ if uploaded_file:
                 else:
                     st.success(f"Feedback saved: {feedback_entry['id']}")
 
-        reviewed_workbook = st.file_uploader(
-            "Optional reviewed XLSX/XLSM for per-field accuracy",
-            type=["xlsx", "xlsm"],
-            key="ground_truth",
-        )
-        if reviewed_workbook and st.button("Calculate accuracy"):
-            temporary = Path("storage/processed") / f"ground_truth_{hashlib.sha256(reviewed_workbook.getvalue()).hexdigest()[:12]}{Path(reviewed_workbook.name).suffix}"
-            temporary.parent.mkdir(parents=True, exist_ok=True)
-            temporary.write_bytes(reviewed_workbook.getvalue())
-            try:
-                storage.put_bytes(
-                    f"processed/{source_hash[:16]}/{temporary.name}",
-                    reviewed_workbook.getvalue(),
-                    content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
-            except Exception as error:
-                st.warning(f"Could not save reviewed workbook to configured storage: {error}")
-            expected_rows = load_template_rows(temporary, pages=st.session_state.selected_pages)
-            report = evaluate_rows(edited_rows, expected_rows)
-            st.metric("Row F1", f"{report['row_f1']:.1%}")
-            st.dataframe(pd.DataFrame(report["fields"]).T, width="stretch")
+        with st.expander("Optional accuracy check", expanded=False):
+            st.caption(
+                "If you have a reviewed XLSX/XLSM, upload it to compare this extraction "
+                "field by field. Skip this step if no reviewed file is available."
+            )
+            reviewed_workbook = st.file_uploader(
+                "Reviewed XLSX/XLSM",
+                type=["xlsx", "xlsm"],
+                key="ground_truth",
+            )
+            if reviewed_workbook and st.button("Calculate accuracy"):
+                temporary = Path("storage/processed") / f"ground_truth_{hashlib.sha256(reviewed_workbook.getvalue()).hexdigest()[:12]}{Path(reviewed_workbook.name).suffix}"
+                temporary.parent.mkdir(parents=True, exist_ok=True)
+                temporary.write_bytes(reviewed_workbook.getvalue())
+                try:
+                    storage.put_bytes(
+                        f"processed/{source_hash[:16]}/{temporary.name}",
+                        reviewed_workbook.getvalue(),
+                        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                except Exception as error:
+                    st.warning(f"Could not save reviewed workbook to configured storage: {error}")
+                expected_rows = load_template_rows(temporary, pages=st.session_state.selected_pages)
+                report = evaluate_rows(edited_rows, expected_rows)
+                st.metric("Row F1", f"{report['row_f1']:.1%}")
+                st.dataframe(pd.DataFrame(report["fields"]).T, width="stretch")
 
         if st.button("Write to XLSM template"):
             output_workbook_name = f"{Path(uploaded_file.name).stem}.xlsm"
